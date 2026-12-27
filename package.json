@@ -1,1 +1,13 @@
-{"description":"Backend khusus PUN Tools: katalog tools yang dikontrol admin untuk user terdaftar (login username+password). Terpisah dari PUN Toko.","engines":{"node":">=18"},"main":"server.js","name":"pun-tools-server","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
+{
+  "description": "Backend khusus PUN Tools: katalog tools (HTML/link/teks) yang dikontrol admin untuk user terdaftar, dengan role Khusus dan PIN per tool. Terpisah dari PUN Toko.",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "server.js",
+  "name": "pun-tools-server",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "version": "1.1.0"
+}

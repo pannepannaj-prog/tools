@@ -12,6 +12,7 @@ ENV DATA_DIR=/data
 RUN mkdir -p /data && chown -R node:node /app /data
 USER node
 
+VOLUME ["/data"]
 EXPOSE 3000
 
 CMD ["node", "server.js"]

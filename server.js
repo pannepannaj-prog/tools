@@ -1,17 +1,19 @@
 'use strict';
 /*
- * PUN Tools Server — backend khusus PUN Tools (satu APK untuk admin
- * + user). Terpisah dari PUN Toko: tidak ada endpoint, data, atau
- * branding toko/e-wallet/pesanan di server ini, dan tidak ada fitur
- * AI Agent. Endpoint lama toko (/api/toko/*) dan AI (/api/ai,
- * /api/auth/*, /api/me, /api/admin/*) membalas 404.
+ * PUN Tools Server v1.1.0 — backend khusus PUN Tools (APK Admin
+ * terpisah + APK user). Terpisah dari PUN Toko: tidak ada endpoint,
+ * data, atau branding toko/e-wallet/pesanan di server ini, dan tidak
+ * ada fitur AI Agent. Endpoint lama toko (/api/toko/*) dan AI
+ * (/api/ai, /api/auth/*, /api/me, /api/admin/*) membalas 404.
  * Node.js zero-dependency: cukup `node server.js`.
  *
- * Admin menambah tools (kode HTML satu file atau link URL) yang
- * langsung muncul di katalog semua user terdaftar; admin juga bisa
- * ban/hapus user, mengatur pengumuman, dan maintenance Tools.
- * Tool pertama yang terpasang otomatis saat database pertama
- * dibuat: Get Coder HTML via Link.
+ * Admin menambah tools (kode HTML satu file, link URL, atau teks)
+ * yang langsung muncul di katalog user terdaftar; admin juga bisa
+ * memberi role Khusus ('special') ke user, mengunci tool per akses
+ * (public / special / pin / special_pin), ban/hapus user, mengatur
+ * pengumuman, dan maintenance Tools. PIN tool di-hash scrypt + salt
+ * dan tidak pernah dikirim ke klien. Tool pertama yang terpasang
+ * otomatis saat database pertama dibuat: Get Coder HTML via Link.
  *
  * Konfigurasi lewat environment variable:
  *   PORT, HOST, ADMIN_USERNAME, ADMIN_PASSWORD, TOKEN_SECRET,
@@ -56,6 +58,7 @@ if (!ADMIN_PASSWORD) {
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 let dbMigrated = false;   // db lama gabungan/toko/AI dibersihkan
 let dbWasFresh = false;   // database Tools baru dibuat (+ seed)
+let dbNormalized = false; // data v1.0 dinormalisasi ke v1.1 (role/access)
 
 function loadDb() {
   try {
@@ -125,9 +128,11 @@ function base64url(buf) {
   return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function signToken(payload) {
+function signToken(payload, ttlSeconds) {
   const now = Math.floor(Date.now() / 1000);
-  const body = { ...payload, iat: now, exp: now + TOKEN_TTL_SECONDS };
+  const ttl = Number.isFinite(ttlSeconds) && ttlSeconds > 0
+    ? Math.floor(ttlSeconds) : TOKEN_TTL_SECONDS;
+  const body = { ...payload, iat: now, exp: now + ttl };
   const encoded = base64url(JSON.stringify(body));
   const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(encoded).digest();
   return encoded + '.' + base64url(sig);
@@ -246,13 +251,39 @@ function cleanInt(v, min, max, fallback) {
   return Math.min(max, Math.max(min, n));
 }
 /* ---------------- PUN Tools ----------------
- * Admin menambah tools (kode HTML satu file atau link URL); user yang
- * daftar + login bisa membuka tools aktif dari katalog. Data disimpan
+ * Admin menambah tools (HTML satu file, link URL, atau teks) dengan
+ * akses public/special/pin/special_pin; user yang daftar + login
+ * bisa membuka tools aktif sesuai role/PIN-nya. Data disimpan
  * langsung di db ({ settings, users, tools, seeded }).
  * Admin memakai ADMIN_USERNAME / ADMIN_PASSWORD dari environment
  * server Tools ini. */
-const TOOLS_VERSION = '1.0.0';
+const TOOLS_VERSION = '1.1.0';
 const TOOL_MAX_CONTENT = 1000000; // karakter kode HTML per tool
+const TOOL_MAX_TEXT = 100000;     // karakter isi per tool teks
+const TOOL_TYPES = ['html', 'link', 'text'];
+const TOOL_ACCESSES = ['public', 'special', 'pin', 'special_pin'];
+const UNLOCK_TTL_SECONDS = 600;   // token buka PIN berlaku 10 menit
+const PIN_MAX_ATTEMPTS = 5;       // gagal unlock sebelum jeda
+const PIN_LOCK_MS = 5 * 60 * 1000;
+
+function normalizeUserRole(role) {
+  return role === 'special' ? 'special' : 'user';
+}
+function normalizeToolType(type) {
+  return TOOL_TYPES.includes(type) ? type : 'html';
+}
+function normalizeToolAccess(access) {
+  return TOOL_ACCESSES.includes(access) ? access : 'public';
+}
+function toolNeedsSpecial(access) {
+  return access === 'special' || access === 'special_pin';
+}
+function toolNeedsPin(access) {
+  return access === 'pin' || access === 'special_pin';
+}
+function toolHasPin(t) {
+  return !!(t && t.pinSalt && t.pinHash);
+}
 const TOOL_ICONS = [
   'screwdriver-wrench', 'wand-magic-sparkles', 'box', 'house', 'palette',
   'clapperboard', 'chart-pie', 'qrcode', 'magnifying-glass', 'comment-dots',
@@ -281,6 +312,9 @@ function defaultToolsApp() {
       category: 'Developer',
       icon: 'screwdriver-wrench',
       type: 'html',
+      access: 'public',
+      pinSalt: null,
+      pinHash: null,
       content: SEED_TOOL_HTML,
       url: '',
       featured: true,
@@ -312,6 +346,26 @@ function ensureToolsApp() {
   }
   if (!Array.isArray(db.users)) db.users = [];
   if (!Array.isArray(db.tools)) db.tools = [];
+  // Normalisasi v1.0 -> v1.1: user lama role 'user', tool lama akses
+  // 'public' tanpa PIN. Data lain (seed/user/tool/pengumuman/settings)
+  // tidak diubah; perubahan disimpan sekali saat startup.
+  for (const u of db.users) {
+    if (!u || typeof u !== 'object') continue;
+    const role = normalizeUserRole(u.role);
+    if (u.role !== role) { u.role = role; dbNormalized = true; }
+  }
+  for (const t of db.tools) {
+    if (!t || typeof t !== 'object') continue;
+    const access = normalizeToolAccess(t.access);
+    if (t.access !== access) { t.access = access; dbNormalized = true; }
+    const type = normalizeToolType(t.type);
+    if (t.type !== type) { t.type = type; dbNormalized = true; }
+    if (!toolNeedsPin(access) && (t.pinSalt || t.pinHash)) {
+      t.pinSalt = null; t.pinHash = null; dbNormalized = true;
+    }
+    if (t.pinSalt === undefined) { t.pinSalt = null; dbNormalized = true; }
+    if (t.pinHash === undefined) { t.pinHash = null; dbNormalized = true; }
+  }
   // Seed hanya sekali: bila katalog dikosongkan admin, tool contoh
   // tidak muncul lagi sendiri.
   if (!db.seeded && db.tools.length === 0) {
@@ -321,40 +375,63 @@ function ensureToolsApp() {
   return db;
 }
 
-function publicToolMeta(t) {
+/* Meta katalog/overview: TIDAK PERNAH memuat url/content/PIN — isi
+ * hanya diberikan endpoint item setelah lolos cek akses, jadi URL
+ * tool link terkunci tidak bocor lewat katalog. `locked` dihitung
+ * untuk peminta: admin tidak pernah terkunci; tool PIN selalu
+ * terkunci di katalog (PIN belum dimasukkan); tool Khusus terkunci
+ * bila user bukan role 'special'. */
+function toolLockedFor(t, auth) {
+  if (auth && auth.admin) return false;
+  const access = normalizeToolAccess(t.access);
+  if (access === 'public') return false;
+  if (toolNeedsPin(access)) return true;
+  const role = auth && auth.user ? normalizeUserRole(auth.user.role) : 'user';
+  return role !== 'special';
+}
+function publicToolMeta(t, auth) {
+  const type = normalizeToolType(t.type);
   return {
     id: t.id,
     name: t.name,
     description: t.description || '',
     category: t.category || 'Umum',
     icon: TOOL_ICONS.includes(t.icon) ? t.icon : 'screwdriver-wrench',
-    type: t.type === 'link' ? 'link' : 'html',
-    url: t.type === 'link' ? (t.url || '') : '',
+    type,
+    access: normalizeToolAccess(t.access),
+    hasPin: toolHasPin(t),
+    locked: toolLockedFor(t, auth),
     featured: !!t.featured,
     active: t.active !== false,
     sort: cleanInt(t.sort, -100000, 100000, 0),
-    contentSize: t.type === 'link' ? 0 : String(t.content || '').length,
+    contentSize: type === 'link' ? 0 : String(t.content || '').length,
     createdAt: t.createdAt || null,
     updatedAt: t.updatedAt || null,
   };
 }
-function sortedTools(list) {
-  return list.map(publicToolMeta).sort((a, b) =>
+function sortedTools(list, auth) {
+  return list.map((t) => publicToolMeta(t, auth)).sort((a, b) =>
     (Number(b.featured) - Number(a.featured)) || (a.sort - b.sort) ||
     String(a.name).localeCompare(String(b.name)));
 }
 function publicToolsUser(u) {
   return {
-    id: u.id, username: u.username, banned: !!u.banned,
+    id: u.id, username: u.username, role: normalizeUserRole(u.role),
+    banned: !!u.banned,
     createdAt: u.createdAt || null, lastLoginAt: u.lastLoginAt || null,
   };
 }
 function toolsStats(app) {
+  const toolsByAccess = { public: 0, special: 0, pin: 0, special_pin: 0 };
+  for (const t of app.tools) toolsByAccess[normalizeToolAccess(t.access)] += 1;
   return {
     totalTools: app.tools.length,
     activeTools: app.tools.filter((t) => t.active !== false).length,
     totalUsers: app.users.length,
+    normalUsers: app.users.filter((u) => normalizeUserRole(u.role) === 'user').length,
+    specialUsers: app.users.filter((u) => normalizeUserRole(u.role) === 'special').length,
     bannedUsers: app.users.filter((u) => u.banned).length,
+    toolsByAccess,
     maintenance: !!app.settings.maintenance,
   };
 }
@@ -367,7 +444,9 @@ function requireToolsAuth(req, res) {
     sendError(res, 401, 'Silakan login dulu untuk membuka PUN Tools.');
     return null;
   }
-  if (payload.role === 'admin') return { admin: true, username: ADMIN_USERNAME };
+  if (payload.role === 'admin') {
+    return { admin: true, username: ADMIN_USERNAME, role: 'admin' };
+  }
   if (payload.role === 'user') {
     const app = ensureToolsApp();
     const user = app.users.find((u) => u.id === payload.sub);
@@ -380,7 +459,12 @@ function requireToolsAuth(req, res) {
       sendJson(res, 403, body);
       return null;
     }
-    return { admin: false, user };
+    // Role selalu dibaca terkini dari db (bukan dari token), jadi
+    // perubahan role/ban oleh admin langsung berlaku.
+    return {
+      admin: false, user,
+      username: user.username, role: normalizeUserRole(user.role),
+    };
   }
   sendError(res, 401, 'Sesi tidak valid. Silakan login lagi.');
   return null;
@@ -414,7 +498,7 @@ async function handleToolsRegister(req, res) {
   const cred = hashPassword(password);
   const now = new Date().toISOString();
   const user = {
-    id: crypto.randomUUID(), username,
+    id: crypto.randomUUID(), username, role: 'user',
     salt: cred.salt, hash: cred.hash,
     banned: false, createdAt: now, lastLoginAt: now,
   };
@@ -465,7 +549,21 @@ async function handleToolsLogin(req, res) {
   user.lastLoginAt = new Date().toISOString();
   saveDb();
   const token = signToken({ sub: user.id, role: 'user', username: user.username });
-  sendJson(res, 200, { ok: true, token, user: { username: user.username, role: 'user' } });
+  sendJson(res, 200, {
+    ok: true, token,
+    user: { username: user.username, role: normalizeUserRole(user.role) },
+  });
+}
+
+function handleToolsMe(req, res) {
+  const auth = requireToolsAuth(req, res);
+  if (!auth) return;
+  sendJson(res, 200, {
+    ok: true,
+    user: { username: auth.username, role: auth.role },
+    role: auth.role,
+    username: auth.username,
+  });
 }
 
 function handleToolsCatalog(req, res) {
@@ -489,35 +587,145 @@ function handleToolsCatalog(req, res) {
   sendJson(res, 200, {
     ok: true,
     settings: app.settings,
-    tools: sortedTools(list),
-    role: auth.admin ? 'admin' : 'user',
-    username: auth.admin ? auth.username : auth.user.username,
+    tools: sortedTools(list, auth),
+    role: auth.role,
+    username: auth.username,
     serverTime: new Date().toISOString(),
   });
 }
 
-function handleToolsItem(req, res, id) {
-  const auth = requireToolsAuth(req, res);
-  if (!auth) return;
+/* Cek bersama item/unlock: maintenance + keberadaan tool.
+ * Mengembalikan { app, tool } atau null (respons sudah dikirim).
+ * Admin selalu boleh, termasuk tool nonaktif (edit/pratinjau). */
+function findToolForAuth(req, res, auth, id) {
   const app = ensureToolsApp();
   if (!auth.admin && app.settings.maintenance) {
-    return sendJson(res, 403, {
+    sendJson(res, 403, {
       ok: false, code: 'maintenance',
       error: app.settings.maintenanceMessage || 'PUN Tools sedang maintenance.',
     });
+    return null;
   }
   const tool = app.tools.find((t) => t.id === id);
   if (!tool || (!auth.admin && tool.active === false)) {
-    return sendError(res, 404, 'Tool tidak ditemukan atau sedang nonaktif. Muat ulang katalog.');
+    sendError(res, 404, 'Tool tidak ditemukan atau sedang nonaktif. Muat ulang katalog.');
+    return null;
   }
+  return { app, tool };
+}
+
+function sendSpecialRequired(res, tool, auth) {
+  sendJson(res, 403, {
+    ok: false, code: 'special_required',
+    error: 'Tool ini khusus user dengan role Khusus. ' +
+      'Minta role Khusus ke admin dulu ya.',
+    tool: publicToolMeta(tool, auth),
+  });
+}
+
+function handleToolsItem(req, res, id, searchParams) {
+  const auth = requireToolsAuth(req, res);
+  if (!auth) return;
+  const found = findToolForAuth(req, res, auth, id);
+  if (!found) return;
+  const { tool } = found;
+  if (!auth.admin) {
+    const access = normalizeToolAccess(tool.access);
+    if (toolNeedsSpecial(access) && auth.role !== 'special') {
+      return sendSpecialRequired(res, tool, auth);
+    }
+    if (toolNeedsPin(access)) {
+      const unlock = searchParams ? searchParams.get('unlock') : null;
+      const payload = unlock ? verifyToken(unlock) : null;
+      const valid = payload && payload.role === 'unlock' &&
+        payload.sub === auth.user.id && payload.tool === tool.id;
+      if (!valid) {
+        return sendJson(res, 403, {
+          ok: false, code: 'pin_required',
+          error: 'Tool ini terkunci PIN. Masukkan PIN-nya dulu untuk membuka.',
+          tool: publicToolMeta(tool, auth),
+        });
+      }
+    }
+  }
+  const type = normalizeToolType(tool.type);
   sendJson(res, 200, {
     ok: true,
     tool: {
-      ...publicToolMeta(tool),
-      content: tool.type === 'link' ? '' : String(tool.content || ''),
-      url: tool.url || '',
+      ...publicToolMeta(tool, auth),
+      content: type === 'link' ? '' : String(tool.content || ''),
+      url: type === 'link' ? String(tool.url || '') : '',
     },
   });
+}
+
+/* Rate limit unlock PIN per user+tool: maks 5 gagal, lalu jeda
+ * 5 menit. Di memori proses (reset saat server restart). */
+const pinAttempts = new Map();
+function pinAttemptKey(userId, toolId) { return userId + ':' + toolId; }
+
+async function handleToolsUnlock(req, res, id) {
+  const auth = requireToolsAuth(req, res);
+  if (!auth) return;
+  const found = findToolForAuth(req, res, auth, id);
+  if (!found) return;
+  const { tool } = found;
+  const access = normalizeToolAccess(tool.access);
+  // Cek role Khusus sebelum cek PIN (user biasa tidak bisa menebak PIN).
+  if (!auth.admin && toolNeedsSpecial(access) && auth.role !== 'special') {
+    req.resume();
+    return sendSpecialRequired(res, tool, auth);
+  }
+  if (!toolNeedsPin(access)) {
+    req.resume();
+    return sendJson(res, 200, { ok: true, unlockToken: null });
+  }
+  const issueToken = () => sendJson(res, 200, {
+    ok: true,
+    unlockToken: signToken({
+      sub: auth.admin ? 'admin' : auth.user.id,
+      role: 'unlock', tool: tool.id, username: auth.username,
+    }, UNLOCK_TTL_SECONDS),
+    expiresInSeconds: UNLOCK_TTL_SECONDS,
+  });
+  if (auth.admin) {
+    req.resume();
+    return issueToken();
+  }
+  const key = pinAttemptKey(auth.user.id, tool.id);
+  const now = Date.now();
+  let entry = pinAttempts.get(key);
+  if (entry && entry.lockedUntil && entry.lockedUntil > now) {
+    req.resume();
+    return sendJson(res, 429, {
+      ok: false, code: 'pin_locked',
+      error: 'Terlalu banyak PIN salah. Tunggu sebentar lalu coba lagi.',
+      retryAfterSeconds: Math.ceil((entry.lockedUntil - now) / 1000),
+    });
+  }
+  if (entry && entry.lockedUntil && entry.lockedUntil <= now) {
+    pinAttempts.delete(key);
+    entry = null;
+  }
+  const body = await readBody(req);
+  const pin = typeof body.pin === 'number' ? String(body.pin)
+    : (typeof body.pin === 'string' ? body.pin : '');
+  const pinOk = /^\d{4,8}$/.test(pin) && toolHasPin(tool) &&
+    verifyPassword(pin, tool.pinSalt, tool.pinHash);
+  if (!pinOk) {
+    const fails = (entry ? entry.fails : 0) + 1;
+    const lockedUntil = fails >= PIN_MAX_ATTEMPTS ? now + PIN_LOCK_MS : 0;
+    pinAttempts.set(key, { fails, lockedUntil });
+    return sendJson(res, 401, {
+      ok: false, code: 'pin_wrong',
+      error: /^\d{4,8}$/.test(pin)
+        ? 'PIN salah. Coba lagi ya.'
+        : 'PIN harus 4-8 digit angka.',
+      attemptsLeft: Math.max(0, PIN_MAX_ATTEMPTS - fails),
+    });
+  }
+  pinAttempts.delete(key);
+  return issueToken();
 }
 
 function handleToolsAdminOverview(req, res) {
@@ -526,12 +734,13 @@ function handleToolsAdminOverview(req, res) {
   sendJson(res, 200, {
     ok: true,
     settings: app.settings,
-    tools: sortedTools(app.tools),
+    tools: sortedTools(app.tools, { admin: true }),
     users: app.users.map(publicToolsUser)
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))),
     stats: toolsStats(app),
     icons: TOOL_ICONS,
     maxContent: TOOL_MAX_CONTENT,
+    maxTextContent: TOOL_MAX_TEXT,
   });
 }
 
@@ -539,24 +748,72 @@ function sanitizeToolInput(body, existing) {
   const base = existing || {};
   const name = cleanStr(body.name !== undefined ? body.name : base.name, 80);
   if (!name) return { error: 'Nama tool belum diisi.' };
-  const type = body.type !== undefined ? cleanStr(body.type, 10) : (base.type || 'html');
-  if (type !== 'html' && type !== 'link') return { error: 'Tipe tool harus html atau link.' };
+  const type = body.type !== undefined ? cleanStr(body.type, 10)
+    : normalizeToolType(base.type);
+  if (!TOOL_TYPES.includes(type)) {
+    return { error: 'Tipe tool harus html, link, atau text.' };
+  }
+  const access = body.access !== undefined ? cleanStr(body.access, 20)
+    : normalizeToolAccess(base.access);
+  if (!TOOL_ACCESSES.includes(access)) {
+    return { error: 'Akses tool harus public, special, pin, atau special_pin.' };
+  }
   const icon = cleanStr(body.icon !== undefined ? body.icon : base.icon, 40);
   if (!TOOL_ICONS.includes(icon)) return { error: 'Ikon tool tidak dikenal. Pilih dari daftar ikon.' };
   let content = '';
   let url = '';
-  if (type === 'html') {
-    content = body.content !== undefined ? String(body.content || '') : String(base.content || '');
-    if (!content.trim()) return { error: 'Kode HTML tool masih kosong. Tempel kode atau import file .html.' };
-    if (content.length > TOOL_MAX_CONTENT) {
-      return { error: 'Kode HTML terlalu besar (' + content.length.toLocaleString('id-ID') +
-        ' karakter, maksimal ' + TOOL_MAX_CONTENT.toLocaleString('id-ID') +
-        '). Perkecil file-nya (mis. kompres gambar) lalu coba lagi.' };
-    }
-  } else {
+  if (type === 'link') {
     url = cleanStr(body.url !== undefined ? body.url : base.url, 600);
     if (!/^https?:\/\/[^\s]+$/i.test(url)) {
       return { error: 'Link tool harus diawali http:// atau https:// dan tanpa spasi.' };
+    }
+  } else {
+    content = body.content !== undefined ? String(body.content || '') : String(base.content || '');
+    if (type === 'text') {
+      if (!content.trim()) return { error: 'Isi teks tool masih kosong. Tulis teksnya dulu.' };
+      if (content.length > TOOL_MAX_TEXT) {
+        return { error: 'Teks tool terlalu panjang (' + content.length.toLocaleString('id-ID') +
+          ' karakter, maksimal ' + TOOL_MAX_TEXT.toLocaleString('id-ID') + ').' };
+      }
+    } else {
+      if (!content.trim()) return { error: 'Kode HTML tool masih kosong. Tempel kode atau import file .html.' };
+      if (content.length > TOOL_MAX_CONTENT) {
+        return { error: 'Kode HTML terlalu besar (' + content.length.toLocaleString('id-ID') +
+          ' karakter, maksimal ' + TOOL_MAX_CONTENT.toLocaleString('id-ID') +
+          '). Perkecil file-nya (mis. kompres gambar) lalu coba lagi.' };
+      }
+    }
+  }
+  /* PIN: body.pin tidak dikirim (undefined/null) = pertahankan PIN
+   * lama; string 4-8 digit = PIN baru; '' atau removePin = hapus.
+   * Akses public/special selalu membersihkan PIN. PIN disimpan
+   * sebagai hash scrypt + salt, tidak pernah polos. */
+  let pinSalt = null;
+  let pinHash = null;
+  const pinProvided = body.pin !== undefined && body.pin !== null;
+  const pinRaw = typeof body.pin === 'number' ? String(body.pin)
+    : (typeof body.pin === 'string' ? body.pin : null);
+  if (pinProvided && pinRaw === null) {
+    return { error: 'PIN harus 4-8 digit angka.' };
+  }
+  if (pinProvided && pinRaw !== '' && !/^\d{4,8}$/.test(pinRaw)) {
+    return { error: 'PIN harus 4-8 digit angka.' };
+  }
+  if (toolNeedsPin(access)) {
+    if (pinProvided && pinRaw !== '') {
+      const cred = hashPassword(pinRaw);
+      pinSalt = cred.salt;
+      pinHash = cred.hash;
+    } else if (body.removePin === true || (pinProvided && pinRaw === '')) {
+      pinSalt = null;
+      pinHash = null;
+    } else if (toolHasPin(base)) {
+      pinSalt = base.pinSalt;
+      pinHash = base.pinHash;
+    }
+    if (!pinSalt || !pinHash) {
+      return { error: 'Tool PIN wajib punya PIN 4-8 digit. ' +
+        'Isi PIN-nya dulu sebelum menyimpan tool ini.' };
     }
   }
   const now = new Date().toISOString();
@@ -566,7 +823,7 @@ function sanitizeToolInput(body, existing) {
       name,
       description: cleanStr(body.description !== undefined ? body.description : base.description, 400),
       category: cleanStr(body.category !== undefined ? body.category : base.category, 40) || 'Umum',
-      icon, type, content, url,
+      icon, type, access, pinSalt, pinHash, content, url,
       featured: body.featured !== undefined ? !!body.featured : !!base.featured,
       active: body.active !== undefined ? !!body.active : base.active !== false,
       sort: cleanInt(body.sort !== undefined ? body.sort : base.sort, -100000, 100000, 0),
@@ -585,7 +842,7 @@ async function handleToolsAdminCreate(req, res) {
   if (error) return sendError(res, 400, error);
   app.tools.push(tool);
   saveDb();
-  sendJson(res, 201, { ok: true, tool: publicToolMeta(tool), stats: toolsStats(app) });
+  sendJson(res, 201, { ok: true, tool: publicToolMeta(tool, { admin: true }), stats: toolsStats(app) });
 }
 
 async function handleToolsAdminPatch(req, res, id) {
@@ -598,7 +855,7 @@ async function handleToolsAdminPatch(req, res, id) {
   if (error) return sendError(res, 400, error);
   app.tools[idx] = tool;
   saveDb();
-  sendJson(res, 200, { ok: true, tool: publicToolMeta(tool), stats: toolsStats(app) });
+  sendJson(res, 200, { ok: true, tool: publicToolMeta(tool, { admin: true }), stats: toolsStats(app) });
 }
 
 function handleToolsAdminDelete(req, res, id) {
@@ -635,6 +892,12 @@ async function handleToolsAdminPatchUser(req, res, id) {
   const user = app.users.find((u) => u.id === id);
   if (!user) return sendError(res, 404, 'User tidak ditemukan.');
   const body = await readBody(req);
+  if (body.role !== undefined) {
+    if (body.role !== 'user' && body.role !== 'special') {
+      return sendError(res, 400, 'Role user harus user atau special.');
+    }
+    user.role = body.role;
+  }
   if (body.banned !== undefined) user.banned = !!body.banned;
   saveDb();
   sendJson(res, 200, { ok: true, user: publicToolsUser(user), stats: toolsStats(app) });
@@ -726,10 +989,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && pathname === '/api/tools/auth/register') return await handleToolsRegister(req, res);
     if (req.method === 'POST' && pathname === '/api/tools/auth/login') return await handleToolsLogin(req, res);
+    if (req.method === 'GET' && pathname === '/api/tools/me') return handleToolsMe(req, res);
     if (req.method === 'GET' && pathname === '/api/tools/catalog') return handleToolsCatalog(req, res);
+    const toolsUnlockMatch = /^\/api\/tools\/item\/([^/]+)\/unlock$/.exec(pathname);
+    if (req.method === 'POST' && toolsUnlockMatch) {
+      return await handleToolsUnlock(req, res, decodeURIComponent(toolsUnlockMatch[1]));
+    }
     const toolsItemMatch = /^\/api\/tools\/item\/([^/]+)$/.exec(pathname);
     if (req.method === 'GET' && toolsItemMatch) {
-      return handleToolsItem(req, res, decodeURIComponent(toolsItemMatch[1]));
+      return handleToolsItem(req, res, decodeURIComponent(toolsItemMatch[1]), url.searchParams);
     }
     if (req.method === 'GET' && pathname === '/api/tools/admin/overview') return handleToolsAdminOverview(req, res);
     if (req.method === 'POST' && pathname === '/api/tools/admin/tools') return await handleToolsAdminCreate(req, res);
@@ -766,8 +1034,11 @@ const server = http.createServer(async (req, res) => {
 // Pertama jalan / migrasi: buat database Tools (+ seed) bila belum
 // ada, atau bersihkan data toko/AI lama dari db.json.
 ensureToolsApp();
-if (dbWasFresh || dbMigrated) {
+if (dbWasFresh || dbMigrated || dbNormalized) {
   saveDb();
+  if (dbNormalized && !dbWasFresh) {
+    console.log('[migrasi] Data v1.0 dinormalisasi ke v1.1: user lama role user, tool lama akses public.');
+  }
   if (dbMigrated) {
     console.log('[migrasi] Data lama (toko/AI) dibuang dari db.json; data Tools dipertahankan.');
   }
